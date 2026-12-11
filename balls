@@ -1,0 +1,656 @@
+-- // НАСТРОЙКИ (SETTINGS) // --
+local CONFIG = {
+    -- [1] SOFT BODY (как в Blender):
+    Mass = 1,                 -- Масса точки
+    GoalStiffness = 105,      -- Goal Spring: жёсткость пружины к цели
+    GoalDamping = 7.1,        -- Goal Damping: затухание колебаний
+    EdgeStiffness = 25,       -- Edge Springs: связь между левым и правым шариком
+    Friction = 0.6,           -- Сопротивление воздуха
+    Gravity = Vector3.new(0, -6, 0), -- Гравитация (0,0,0 = выключить)
+    Speed = 1,                -- Скорость симуляции (как Speed в Blender)
+    Substeps = 120,           -- Частота фиксированного шага физики (Гц)
+    MaxSpeed = 30,            -- Ограничение скорости шарика (защита от «выстрелов»)
+
+    MaxDisplacement = 0.59,   -- Максимальное смещение от цели (без столкновений)
+    Bounce = 0.35,            -- Отскок от границы смещения (0 = нет, 1 = упругий)
+    PhysicsScale = 0.6,       -- Визуальная сила движения (1 = полная)
+
+    UseSkinColor = true,      -- Цвет кожи торса
+
+    -- [2] ШАРИКИ СЗАДИ (BACK):
+    Back_Enabled = true,
+    Back_Offset = Vector3.new(0, -1, 0.65),
+    Back_Spacing = 0.85,
+    Back_Size = Vector3.new(1.25, 1.25, 1.25),
+    Back_ApplyPantsTexture = false,
+
+    -- [3] ШАРИКИ СПЕРЕДИ / ГРУДЬ (CHEST):
+    Chest_Enabled = true,
+    Chest_Offset = Vector3.new(0, 0.25, -0.65),
+    Chest_Spacing = 0.85,
+    Chest_Size = Vector3.new(1.15, 1.15, 1.15),
+    Chest_ApplyShirtTexture = false,
+
+    -- [4] СТОЛКНОВЕНИЯ (COLLISIONS):
+    Collision_Enabled = true,         -- Включить столкновения с миром
+    Collision_Players = true,         -- Сталкиваться с другими игроками/NPC
+    Collision_Bounce = 0.25,          -- Упругость при ударе (0 = желе, 1 = резиновый мяч)
+    Collision_Friction = 6,           -- Трение при скольжении по поверхности (1/сек)
+    Collision_MaxDisplacement = 1.0,  -- Жёсткий лимит отлёта от цели (шарик не отделится от тела)
+    Collision_QueryMargin = 1,        -- Запас радиуса поиска объектов вокруг шарика
+    Collision_MaxPartSpeed = 40,      -- Ограничение учитываемой скорости чужих деталей
+    Collision_AntiTunnel = true,      -- Луч от торса к шарику: не даёт пройти сквозь стены/пол/Terrain
+
+    -- [5] ТОЛКАНИЕ ОБЪЕКТОВ (PUSH):
+    Push_Enabled = true,              -- Шарики толкают незакреплённые детали
+    Push_Strength = 1,                -- Сила толчка
+    Push_MaxSpeedChange = 3,          -- Макс. изменение скорости детали за кадр (studs/s)
+
+    -- [6] ПРОЧЕЕ:
+    SpawnWarmup = 0.35,               -- Секунды после появления, когда шарики «прикреплены» к телу
+    TeleportDistance = 6,             -- Если шарик дальше этого от цели — мгновенный сброс
+}
+
+-- // СЕРВИСЫ // --
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local PhysicsService = game:GetService("PhysicsService")
+local player = Players.LocalPlayer
+
+-- // ПЕРЕМЕННЫЕ // --
+local groups = {}
+local renderConnection = nil
+local diedConnection = nil
+local seatConnection = nil
+local accumulator = 0
+local overlapParams = nil
+local rayParams = nil
+local myCollisionGroup = "Default"
+local session = 0 -- токен текущей инициализации (защита от дублей)
+
+-- // УТИЛИТЫ // --
+local function clampMag(v, maxMag)
+    local mag = v.Magnitude
+    if mag > maxMag then
+        return v * (maxMag / mag)
+    end
+    return v
+end
+
+local function getSkinColor(char)
+    local bodyColors = char:FindFirstChildOfClass("BodyColors")
+    if bodyColors then
+        return bodyColors.TorsoColor3
+    end
+    local part = char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso")
+    return part and part.Color or Color3.fromRGB(215, 175, 135)
+end
+
+local function getClothingTextures(char)
+    local pantsTex, shirtTex
+    local pants = char:FindFirstChildOfClass("Pants")
+    if pants and pants.PantsTemplate ~= "" then
+        pantsTex = pants.PantsTemplate
+    end
+    local shirt = char:FindFirstChildOfClass("Shirt")
+    if shirt and shirt.ShirtTemplate ~= "" then
+        shirtTex = shirt.ShirtTemplate
+    end
+    return pantsTex, shirtTex
+end
+
+-- Шарик = Part + SpecialMesh(Sphere). Parent выставляется позже, когда позиция уже известна
+local function createBall(name, size, restOffset)
+    local part = Instance.new("Part")
+    part.Name = name
+    part.Size = size
+    part.Material = Enum.Material.SmoothPlastic
+    part.CanCollide = false
+    part.CanTouch = false
+    part.CanQuery = false
+    part.Anchored = true
+    part.CastShadow = false
+
+    local mesh = Instance.new("SpecialMesh")
+    mesh.MeshType = Enum.MeshType.Sphere
+    mesh.Scale = Vector3.one
+    mesh.Parent = part
+
+    return {
+        part = part,
+        mesh = mesh,
+        rest = restOffset,
+        pos = nil,
+        vel = Vector3.zero,
+        target = Vector3.zero,
+
+        radius = size.X / 2,
+        colliders = {},
+        contact = false,
+        blend = 0,
+    }
+end
+
+local function cleanup()
+    if renderConnection then renderConnection:Disconnect() renderConnection = nil end
+    if diedConnection then diedConnection:Disconnect() diedConnection = nil end
+    if seatConnection then seatConnection:Disconnect() seatConnection = nil end
+    for _, g in ipairs(groups) do
+        for _, b in ipairs(g.balls) do
+            b.part:Destroy()
+        end
+    end
+    groups = {}
+    accumulator = 0
+end
+
+-- Цвет и текстуры (применяется сразу и повторно после загрузки внешности)
+local function applyAppearance(char)
+    local skin = CONFIG.UseSkinColor and getSkinColor(char) or nil
+    local pantsTex, shirtTex = getClothingTextures(char)
+
+    for _, g in ipairs(groups) do
+        local tex = nil
+        if g.texture == "pants" then tex = pantsTex
+        elseif g.texture == "shirt" then tex = shirtTex end
+
+        for _, ball in ipairs(g.balls) do
+            if skin then ball.part.Color = skin end
+            ball.mesh.TextureId = tex or ""
+        end
+    end
+end
+
+-- Фильтры поиска/лучей: игнорируем себя, камеру (там шарики) и своё сиденье
+local function updateFilters(char, humanoid, camera)
+    local list = { char, camera }
+    if humanoid.SeatPart then
+        table.insert(list, humanoid.SeatPart)
+    end
+    overlapParams.FilterDescendantsInstances = list
+    rayParams.FilterDescendantsInstances = list
+end
+
+-- // СТОЛКНОВЕНИЯ // --
+
+-- Возвращает: твёрдая ли часть, является ли частью персонажа
+local function isSolid(part)
+    if part:IsA("Terrain") then return false, false end
+    if part.Name == "HumanoidRootPart" then return false, false end
+
+    local parent = part.Parent
+    if parent and (parent:IsA("Accessory") or parent:IsA("Tool")) then
+        return false, false
+    end
+
+    local model = part:FindFirstAncestorOfClass("Model")
+    if model and model:FindFirstChildOfClass("Humanoid") then
+        return CONFIG.Collision_Players, true
+    end
+
+    if not part.CanCollide then return false, false end
+
+    -- учитываем Collision Groups
+    local ok, collidable = pcall(PhysicsService.CollisionGroupsAreCollidable, PhysicsService, myCollisionGroup, part.CollisionGroup)
+    if ok and not collidable then return false, false end
+
+    return true, false
+end
+
+-- Собирает ближайшие объекты (один раз за кадр на шарик)
+local function refreshColliders(ball, anchor)
+    local list = {}
+    ball.colliders = list
+
+    local parts = workspace:GetPartBoundsInRadius(
+        ball.pos,
+        ball.radius + CONFIG.Collision_QueryMargin,
+        overlapParams
+    )
+
+    for _, part in ipairs(parts) do
+        local solid, isChar = isSolid(part)
+        if solid then
+            local cf = part.CFrame
+            local inv = cf:Inverse()
+            local half = part.Size / 2
+            local isSphere = part:IsA("Part") and part.Shape == Enum.PartType.Ball
+            local sphereRadius = math.min(part.Size.X, part.Size.Y, part.Size.Z) / 2
+
+            -- Если торс игрока находится ВНУТРИ детали — игнорируем её (иначе шарики будут выбрасываться)
+            local inside
+            if isSphere then
+                inside = (anchor - cf.Position).Magnitude < sphereRadius
+            else
+                local la = inv * anchor
+                inside = math.abs(la.X) < half.X and math.abs(la.Y) < half.Y and math.abs(la.Z) < half.Z
+            end
+
+            if not inside then
+                local pushable = false
+                if CONFIG.Push_Enabled and not isChar then
+                    local root = part.AssemblyRootPart
+                    pushable = root ~= nil and not root.Anchored
+                end
+
+                table.insert(list, {
+                    part = part,
+                    cf = cf,
+                    inv = inv,
+                    half = half,
+                    isSphere = isSphere,
+                    sphereRadius = sphereRadius,
+                    vel = clampMag(part.AssemblyLinearVelocity, CONFIG.Collision_MaxPartSpeed),
+                    pushable = pushable,
+                    impulse = Vector3.zero,
+                })
+            end
+        end
+    end
+end
+
+-- Столкновение шарика (сфера) с объектами
+local function collideBall(ball, h)
+    local radius = ball.radius
+
+    for _, c in ipairs(ball.colliders) do
+        local n, pen
+
+        if c.isSphere then
+            local diff = ball.pos - c.cf.Position
+            local dist = diff.Magnitude
+            local minDist = c.sphereRadius + radius
+            if dist < minDist then
+                n = dist > 1e-4 and diff / dist or Vector3.yAxis
+                pen = minDist - dist
+            end
+        else
+            local lp = c.inv * ball.pos
+            local half = c.half
+            local closest = Vector3.new(
+                math.clamp(lp.X, -half.X, half.X),
+                math.clamp(lp.Y, -half.Y, half.Y),
+                math.clamp(lp.Z, -half.Z, half.Z)
+            )
+            local d = lp - closest
+            local dist = d.Magnitude
+
+            if dist > 1e-4 then
+                if dist < radius then
+                    n = c.cf:VectorToWorldSpace(d / dist)
+                    pen = radius - dist
+                end
+            else
+                -- Центр шарика внутри коробки: выталкиваем В СТОРОНУ ТЕЛА (а не через ближайшую грань)
+                local lt = c.inv * ball.target
+                local bestAxis, bestDist, bestSign
+
+                for _, ax in ipairs({ "X", "Y", "Z" }) do
+                    local hv = half[ax]
+                    if math.abs(lt[ax]) > hv then
+                        local s = lt[ax] >= 0 and 1 or -1
+                        local dd = hv - s * lp[ax]
+                        if not bestDist or dd < bestDist then
+                            bestDist, bestAxis, bestSign = dd, ax, s
+                        end
+                    end
+                end
+
+                local ln, m
+                if bestAxis then
+                    local comps = { X = 0, Y = 0, Z = 0 }
+                    comps[bestAxis] = bestSign
+                    ln = Vector3.new(comps.X, comps.Y, comps.Z)
+                    m = bestDist
+                else
+                    -- запасной вариант: ближайшая грань
+                    local dx = half.X - math.abs(lp.X)
+                    local dy = half.Y - math.abs(lp.Y)
+                    local dz = half.Z - math.abs(lp.Z)
+                    if dx <= dy and dx <= dz then
+                        ln = Vector3.new(lp.X >= 0 and 1 or -1, 0, 0); m = dx
+                    elseif dy <= dz then
+                        ln = Vector3.new(0, lp.Y >= 0 and 1 or -1, 0); m = dy
+                    else
+                        ln = Vector3.new(0, 0, lp.Z >= 0 and 1 or -1); m = dz
+                    end
+                end
+
+                n = c.cf:VectorToWorldSpace(ln)
+                pen = m + radius
+            end
+        end
+
+        if n then
+            ball.contact = true
+            ball.pos = ball.pos + n * pen
+
+            local rel = ball.vel - c.vel
+            local vn = rel:Dot(n)
+            if vn < 0 then
+                local tangent = rel - n * vn
+                tangent = tangent * math.max(0, 1 - CONFIG.Collision_Friction * h)
+                rel = tangent - n * vn * CONFIG.Collision_Bounce
+                ball.vel = c.vel + rel
+
+                if c.pushable then
+                    c.impulse = c.impulse + n * vn * (1 + CONFIG.Collision_Bounce) * CONFIG.Mass * CONFIG.Push_Strength
+                end
+            end
+        end
+    end
+end
+
+-- Защита от прохождения сквозь стены/пол/Terrain: луч от торса к шарику
+local function antiTunnel(ball, origin)
+    local dir = ball.pos - origin
+    local dist = dir.Magnitude
+    if dist < 1e-3 then return end
+
+    local unit = dir / dist
+    local result = workspace:Raycast(origin, unit * (dist + ball.radius), rayParams)
+    if not result then return end
+
+    -- Игроков/NPC луч не учитывает (с ними работают обычные столкновения)
+    local model = result.Instance:FindFirstAncestorOfClass("Model")
+    if model and model:FindFirstChildOfClass("Humanoid") then return end
+
+    local n = result.Normal
+    ball.pos = result.Position + n * ball.radius
+    local vn = ball.vel:Dot(n)
+    if vn < 0 then
+        ball.vel = ball.vel - n * vn
+    end
+    ball.contact = true
+end
+
+-- Применение накопленных импульсов к незакреплённым деталям
+local function applyPushImpulses(g)
+    if not CONFIG.Push_Enabled then return end
+
+    for _, ball in ipairs(g.balls) do
+        for _, c in ipairs(ball.colliders) do
+            if c.pushable and c.impulse.Magnitude > 1e-4 then
+                local part = c.part
+                if part.Parent then
+                    local root = part.AssemblyRootPart
+                    if root and not root.Anchored then
+                        local imp = c.impulse
+                        local maxImp = part.AssemblyMass * CONFIG.Push_MaxSpeedChange
+                        if imp.Magnitude > maxImp then
+                            imp = imp.Unit * maxImp
+                        end
+                        part:ApplyImpulseAtPosition(imp, ball.pos)
+                    end
+                end
+                c.impulse = Vector3.zero
+            end
+        end
+    end
+end
+
+-- // ФИЗИКА // --
+local function clampDisplacement(ball, maxDisp, bounce)
+    local off = ball.pos - ball.target
+    local mag = off.Magnitude
+    if mag > maxDisp then
+        local n = off / mag
+        ball.pos = ball.target + n * maxDisp
+        if bounce then
+            local vn = ball.vel:Dot(n)
+            if vn > 0 then
+                ball.vel = ball.vel - n * vn * (1 + bounce)
+            end
+        end
+    end
+end
+
+local function snapBall(ball, torsoCF)
+    ball.pos = torsoCF * ball.rest
+    ball.target = ball.pos
+    ball.vel = Vector3.zero
+end
+
+local function stepGroup(g, torsoCF, h)
+    local balls = g.balls
+    local a, b = balls[1], balls[2]
+
+    for _, ball in ipairs(balls) do
+        ball.target = torsoCF * ball.rest
+    end
+
+    local offA = a.pos - a.target
+    local offB = b.pos - b.target
+
+    local function integrate(ball, myOff, otherOff)
+        local goalForce = -myOff * CONFIG.GoalStiffness
+        local dampForce = -ball.vel * CONFIG.GoalDamping
+        local edgeForce = (otherOff - myOff) * CONFIG.EdgeStiffness
+        local frictionF = -ball.vel * CONFIG.Friction
+        local gravityF  = CONFIG.Gravity * CONFIG.Mass
+
+        local acc = (goalForce + dampForce + edgeForce + frictionF + gravityF) / CONFIG.Mass
+        ball.vel = ball.vel + acc * h
+    end
+
+    integrate(a, offA, offB)
+    integrate(b, offB, offA)
+
+    for _, ball in ipairs(balls) do
+        ball.vel = clampMag(ball.vel, CONFIG.MaxSpeed)
+        ball.pos = ball.pos + ball.vel * h
+
+        clampDisplacement(ball, CONFIG.MaxDisplacement, CONFIG.Bounce)
+
+        if CONFIG.Collision_Enabled then
+            collideBall(ball, h)
+            -- жёсткий лимит: шарик не может отделиться от тела
+            clampDisplacement(ball, CONFIG.Collision_MaxDisplacement, nil)
+        end
+
+        -- Защита от NaN
+        if ball.pos.X ~= ball.pos.X or ball.pos.Y ~= ball.pos.Y or ball.pos.Z ~= ball.pos.Z then
+            snapBall(ball, torsoCF)
+        end
+    end
+end
+
+-- Визуальное обновление
+local function renderGroup(g, torsoCF, dt)
+    local rot = torsoCF.Rotation
+    for _, ball in ipairs(g.balls) do
+        local goal = ball.contact and 1 or 0
+        local rate = (goal == 1) and 40 or 6
+        if goal > ball.blend then
+            ball.blend = math.min(goal, ball.blend + rate * dt)
+        else
+            ball.blend = math.max(goal, ball.blend - rate * dt)
+        end
+
+        local scale = CONFIG.PhysicsScale + (1 - CONFIG.PhysicsScale) * ball.blend
+        local off = ball.pos - ball.target
+        local visualPos = ball.target + off * scale
+        ball.part.CFrame = CFrame.new(visualPos) * rot
+    end
+end
+
+-- // ИНИЦИАЛИЗАЦИЯ // --
+local function addGroup(prefix, offset, spacing, size, textureKind)
+    local half = spacing / 2
+    table.insert(groups, {
+        texture = textureKind,
+        balls = {
+            createBall(prefix .. "_L", size, offset + Vector3.new(-half, 0, 0)),
+            createBall(prefix .. "_R", size, offset + Vector3.new(half, 0, 0)),
+        }
+    })
+end
+
+local function init(char)
+    session += 1
+    local mySession = session
+    cleanup()
+
+    local humanoid = char:WaitForChild("Humanoid", 10)
+    if not humanoid or mySession ~= session then return end
+
+    -- Ищем торс без долгих ожиданий (раньше R6 ждал 2 секунды зря)
+    local torso
+    local t0 = os.clock()
+    repeat
+        torso = char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso")
+        if not torso then task.wait() end
+    until torso or os.clock() - t0 > 5 or mySession ~= session
+    if not torso or mySession ~= session then return end
+
+    -- Ждём, пока персонаж окажется в workspace
+    t0 = os.clock()
+    while not char:IsDescendantOf(workspace) do
+        if mySession ~= session or os.clock() - t0 > 5 then return end
+        task.wait()
+    end
+
+    local camera = workspace.CurrentCamera or workspace:WaitForChild("Camera", 5)
+    if not camera or mySession ~= session or humanoid.Health <= 0 then return end
+
+    myCollisionGroup = torso.CollisionGroup
+
+    overlapParams = OverlapParams.new()
+    overlapParams.FilterType = Enum.RaycastFilterType.Exclude
+    overlapParams.MaxParts = 64
+
+    rayParams = RaycastParams.new()
+    rayParams.FilterType = Enum.RaycastFilterType.Exclude
+    rayParams.RespectCanCollide = true
+    rayParams.CollisionGroup = myCollisionGroup
+
+    updateFilters(char, humanoid, camera)
+    seatConnection = humanoid:GetPropertyChangedSignal("SeatPart"):Connect(function()
+        updateFilters(char, humanoid, camera)
+    end)
+
+    -- Создаём шарики
+    if CONFIG.Back_Enabled then
+        addGroup("BackBall", CONFIG.Back_Offset, CONFIG.Back_Spacing, CONFIG.Back_Size,
+            CONFIG.Back_ApplyPantsTexture and "pants" or nil)
+    end
+    if CONFIG.Chest_Enabled then
+        addGroup("ChestBall", CONFIG.Chest_Offset, CONFIG.Chest_Spacing, CONFIG.Chest_Size,
+            CONFIG.Chest_ApplyShirtTexture and "shirt" or nil)
+    end
+
+    -- Ставим на место ДО появления в мире (никаких «прилётов» из нуля)
+    local torsoCF = torso.CFrame
+    for _, g in ipairs(groups) do
+        for _, ball in ipairs(g.balls) do
+            snapBall(ball, torsoCF)
+            ball.part.CFrame = CFrame.new(ball.pos) * torsoCF.Rotation
+        end
+    end
+
+    applyAppearance(char)
+
+    for _, g in ipairs(groups) do
+        for _, ball in ipairs(g.balls) do
+            ball.part.Parent = camera
+        end
+    end
+
+    -- Когда внешность загрузится — обновляем цвет и текстуры
+    task.spawn(function()
+        local start = os.clock()
+        while mySession == session and not player:HasAppearanceLoaded() and os.clock() - start < 15 do
+            task.wait(0.25)
+        end
+        if mySession == session then
+            applyAppearance(char)
+        end
+    end)
+
+    diedConnection = humanoid.Died:Connect(cleanup)
+
+    local fixedStep = 1 / CONFIG.Substeps
+    local warmup = CONFIG.SpawnWarmup
+
+    renderConnection = RunService.RenderStepped:Connect(function(dt)
+        if not torso.Parent or humanoid.Health <= 0 then
+            cleanup()
+            return
+        end
+
+        local cf = torso.CFrame
+
+        -- Прогрев: сразу после появления шарики жёстко привязаны к телу
+        if warmup > 0 then
+            warmup -= dt
+            for _, g in ipairs(groups) do
+                for _, ball in ipairs(g.balls) do
+                    snapBall(ball, cf)
+                    ball.contact = false
+                end
+                renderGroup(g, cf, dt)
+            end
+            return
+        end
+
+        -- Сброс при телепортации / резком рывке
+        for _, g in ipairs(groups) do
+            for _, ball in ipairs(g.balls) do
+                if (ball.pos - (cf * ball.rest)).Magnitude > CONFIG.TeleportDistance then
+                    for _, b2 in ipairs(g.balls) do
+                        snapBall(b2, cf)
+                    end
+                    break
+                end
+            end
+        end
+
+        accumulator += math.min(dt, 0.05) * CONFIG.Speed
+        local willStep = accumulator >= fixedStep
+
+        for _, g in ipairs(groups) do
+            for _, ball in ipairs(g.balls) do
+                ball.contact = false
+            end
+        end
+
+        if willStep and CONFIG.Collision_Enabled then
+            local anchor = cf.Position
+            for _, g in ipairs(groups) do
+                for _, ball in ipairs(g.balls) do
+                    refreshColliders(ball, anchor)
+                end
+            end
+        end
+
+        while accumulator >= fixedStep do
+            accumulator -= fixedStep
+            for _, g in ipairs(groups) do
+                stepGroup(g, cf, fixedStep)
+            end
+        end
+
+        -- Анти-прохождение сквозь стены/пол
+        if CONFIG.Collision_Enabled and CONFIG.Collision_AntiTunnel then
+            local origin = cf.Position
+            for _, g in ipairs(groups) do
+                for _, ball in ipairs(g.balls) do
+                    antiTunnel(ball, origin)
+                end
+            end
+        end
+
+        for _, g in ipairs(groups) do
+            if willStep then
+                applyPushImpulses(g)
+            end
+            renderGroup(g, cf, dt)
+        end
+    end)
+end
+
+-- Автоматический респавн
+player.CharacterAdded:Connect(init)
+if player.Character then
+    task.spawn(init, player.Character)
+end
